@@ -56,3 +56,6 @@ dist/
 
 # Tokens and Secrets
 bearer_token.txt
+.vs/VSWorkspaceState.json
+.vs/j_oauth_mcp_server/v17/.wsuo
+.vs/j_oauth_mcp_server/v17/DocumentLayout.json

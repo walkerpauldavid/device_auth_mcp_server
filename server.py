@@ -95,7 +95,7 @@ class AzureOAuth2Client:
         """
         # Use environment variable scope if none provided
         if scope is None:
-            scope = os.getenv("OAUTH2_SCOPE", "api://08eeb6a4-4aee-406f-baa5-4922993f09f3/.default")
+            scope = os.getenv("OAUTH2_SCOPE")
 
         headers = {
             "Content-Type": "application/x-www-form-urlencoded"
@@ -227,7 +227,7 @@ async def get_cached_token(scope: str = None) -> Dict[str, Any]:
 
     # Use environment variable scope if none provided
     if scope is None:
-        scope = os.getenv("OAUTH2_SCOPE", "https://graph.microsoft.com/.default")
+        scope = os.getenv("OAUTH2_SCOPE")
 
     # Check if we have a valid cached token
     if (_cached_token and
@@ -293,7 +293,7 @@ async def initiate_device_flow() -> Dict[str, Any]:
     """
     tenant_id = os.getenv("TENANT_ID")
     client_id = os.getenv("CLIENT_ID")
-    scope = os.getenv("OAUTH2_SCOPE", "api://08eeb6a4-4aee-406f-baa5-4922993f09f3/.default")
+    scope = os.getenv("OAUTH2_SCOPE")
 
     if not tenant_id or not client_id:
         raise ValueError("TENANT_ID and CLIENT_ID must be set in .env file")
