@@ -51,6 +51,10 @@ logger.info(f"Logging initialized. Writing logs to: {os.path.abspath(LOG_FILE)}"
 # Initialize FastMCP server
 mcp = FastMCP("OAuth MCP Server")
 
+# Get AUTH_METHOD from environment
+AUTH_METHOD = os.getenv("AUTH_METHOD", "DEVICE_CODE").upper()
+logger.info(f"OAuth MCP Server initializing with AUTH_METHOD={AUTH_METHOD}")
+
 # Register MCP Prompts for workflow guidance
 from prompts import register_prompts
 register_prompts(mcp)
@@ -95,7 +99,9 @@ class AzureOAuth2Client:
         """
         # Use environment variable scope if none provided
         if scope is None:
-            scope = os.getenv("OAUTH2_SCOPE", "api://08eeb6a4-4aee-406f-baa5-4922993f09f3/.default")
+            scope = os.getenv("OAUTH2_SCOPE")
+            if not scope:
+                raise ValueError("OAUTH2_SCOPE must be set in .env file or provided as parameter")
 
         headers = {
             "Content-Type": "application/x-www-form-urlencoded"
@@ -139,8 +145,8 @@ class AzureOAuth2Client:
                 raise Exception(f"Token request failed: {str(e)}")
 
 
-# Initialize OAuth2 client and cached token
-_cached_token = None
+# Initialize OAuth2 client and cached tokens (keyed by scope)
+_cached_tokens = {}
 
 try:
     oauth_client = AzureOAuth2Client()
@@ -220,23 +226,26 @@ async def get_cached_token(scope: str = None) -> Dict[str, Any]:
     Raises:
         Exception if AUTH_METHOD=DEVICE_CODE (token must be passed as parameter)
     """
-    global _cached_token
+    global _cached_tokens
 
     # Get authentication method from environment (default to DEVICE_CODE for user-delegated auth)
     auth_method = os.getenv("AUTH_METHOD", "DEVICE_CODE").upper()
 
     # Use environment variable scope if none provided
     if scope is None:
-        scope = os.getenv("OAUTH2_SCOPE", "https://graph.microsoft.com/.default")
+        scope = os.getenv("OAUTH2_SCOPE")
+        if not scope:
+            raise ValueError("OAUTH2_SCOPE must be set in .env file or provided as parameter")
 
-    # Check if we have a valid cached token
-    if (_cached_token and
-        "expires_at" in _cached_token and
-        datetime.now() < _cached_token["expires_at"]):
-        logger.debug(f"Using cached token (auth_method={auth_method})")
-        return _cached_token
+    # CACHE DISABLED - Always fetch new token to avoid 401 errors
+    # Check if we have a valid cached token FOR THIS SCOPE
+    # if (scope in _cached_tokens and
+    #     "expires_at" in _cached_tokens[scope] and
+    #     datetime.now() < _cached_tokens[scope]["expires_at"]):
+    #     logger.debug(f"Using cached token for scope: {scope} (auth_method={auth_method})")
+    #     return _cached_tokens[scope]
 
-    logger.info(f"Token expired or not cached, acquiring new token using {auth_method}")
+    logger.info(f"Acquiring new token for scope '{scope}' using {auth_method} (caching disabled)")
 
     # Fetch new token based on auth method
     if auth_method == "DEVICE_CODE":
@@ -255,9 +264,12 @@ async def get_cached_token(scope: str = None) -> Dict[str, Any]:
         if not oauth_client:
             raise Exception("OAuth2 client not initialized. Check CLIENT_SECRET environment variable.")
 
-        _cached_token = await oauth_client.get_access_token(scope)
-        logger.info("New token acquired and cached via CLIENT_CREDENTIALS")
-        return _cached_token
+        # CACHE DISABLED - Return token directly without caching
+        # Cache the token BY SCOPE so different scopes don't overwrite each other
+        # _cached_tokens[scope] = await oauth_client.get_access_token(scope)
+        token = await oauth_client.get_access_token(scope)
+        logger.info(f"New token acquired via CLIENT_CREDENTIALS for scope: {scope} (not cached)")
+        return token
     else:
         raise Exception(
             f"Invalid AUTH_METHOD: {auth_method}\n"
@@ -293,7 +305,10 @@ async def initiate_device_flow() -> Dict[str, Any]:
     """
     tenant_id = os.getenv("TENANT_ID")
     client_id = os.getenv("CLIENT_ID")
-    scope = os.getenv("OAUTH2_SCOPE", "api://08eeb6a4-4aee-406f-baa5-4922993f09f3/.default")
+    scope = os.getenv("OAUTH2_SCOPE")
+
+    if not scope:
+        raise ValueError("OAUTH2_SCOPE must be set in .env file")
 
     if not tenant_id or not client_id:
         raise ValueError("TENANT_ID and CLIENT_ID must be set in .env file")
@@ -419,7 +434,6 @@ async def poll_for_token(device_code: str, interval: int = 5, max_attempts: int 
 #     return file_path
 
 
-@mcp.tool()
 async def start_device_auth() -> str:
     """
     STEP 1: Start the OAuth 2.0 Device Authorization Flow and get the user code.
@@ -489,7 +503,6 @@ After you complete authentication, ask me to "complete device authentication" to
         }, indent=2)
 
 
-@mcp.tool()
 async def complete_device_auth() -> str:
     """
     STEP 2: Complete the device authentication and retrieve the bearer token.
@@ -555,7 +568,6 @@ async def complete_device_auth() -> str:
         }, indent=2)
 
 
-@mcp.tool()
 async def device_auth_flow() -> str:
     """
     Execute the complete OAuth 2.0 Device Authorization Grant Flow (ONE-STEP VERSION).
@@ -684,6 +696,12 @@ async def get_azure_token_info(scope: str = None) -> str:
         JSON string with token details
     """
     try:
+        # Use environment variable scope if none provided
+        if scope is None:
+            scope = os.getenv("OAUTH2_SCOPE")
+            if not scope:
+                raise ValueError("OAUTH2_SCOPE must be set in .env file or provided as parameter")
+
         token_data = await get_cached_token(scope)
 
         # Get authentication method
@@ -692,12 +710,13 @@ async def get_azure_token_info(scope: str = None) -> str:
         # Prepare response data (excluding sensitive information)
         info = {
             "auth_method": auth_method,
+            "requested_scope": scope,
             "token_type": token_data.get("token_type", "Bearer"),
             "expires_in": token_data.get("expires_in"),
             "expires_at": token_data.get("expires_at").isoformat() if "expires_at" in token_data else None,
             "scope": token_data.get("scope"),
             "access_token_preview": f"{token_data['access_token'][:20]}..." if "access_token" in token_data else None,
-            "cached": _cached_token is not None
+            "cached": scope in _cached_tokens
         }
 
         return json.dumps(info, indent=2)
@@ -706,19 +725,32 @@ async def get_azure_token_info(scope: str = None) -> str:
 
 
 @mcp.tool()
-async def test_azure_token(api_endpoint: str = "https://graph.microsoft.com/v1.0/me",
-                          scope: str = "https://graph.microsoft.com/.default") -> str:
+async def test_azure_token(api_endpoint: str = None,
+                          scope: str = None) -> str:
     """
     Test the Azure token by making an authenticated API call.
 
     Args:
-        api_endpoint: API endpoint to test (default: Microsoft Graph /me)
-        scope: OAuth2 scope for the token
+        api_endpoint: API endpoint to test (optional - must be provided)
+        scope: OAuth2 scope for the token (default: from OAUTH2_SCOPE env var)
 
     Returns:
         API response or error message
     """
     try:
+        # Validate that api_endpoint is provided
+        if not api_endpoint:
+            return json.dumps({
+                "status": "error",
+                "message": "api_endpoint parameter is required. Please provide the API endpoint URL to test."
+            }, indent=2)
+
+        # Use environment variable scope if none provided
+        if scope is None:
+            scope = os.getenv("OAUTH2_SCOPE")
+            if not scope:
+                raise ValueError("OAUTH2_SCOPE must be set in .env file or provided as parameter")
+
         # Get the token
         token_data = await get_cached_token(scope)
         bearer_token = f"Bearer {token_data['access_token']}"
@@ -797,11 +829,20 @@ async def check_auth_config() -> str:
             config["status"] = "INVALID"
             config["error"] = f"Invalid AUTH_METHOD '{auth_method}'. Must be 'CLIENT_CREDENTIALS' or 'DEVICE_CODE'"
 
-        # Check if token is currently cached
-        config["token_cached"] = _cached_token is not None
-        if _cached_token and "expires_at" in _cached_token:
-            config["cached_token_expires_at"] = _cached_token["expires_at"].isoformat()
-            config["cached_token_valid"] = datetime.now() < _cached_token["expires_at"]
+        # Check if any tokens are currently cached
+        config["tokens_cached_count"] = len(_cached_tokens)
+        config["cached_scopes"] = list(_cached_tokens.keys()) if _cached_tokens else []
+
+        # Show details for each cached token
+        if _cached_tokens:
+            cached_details = {}
+            for scope, token in _cached_tokens.items():
+                if "expires_at" in token:
+                    cached_details[scope] = {
+                        "expires_at": token["expires_at"].isoformat(),
+                        "valid": datetime.now() < token["expires_at"]
+                    }
+            config["cached_tokens_details"] = cached_details
 
         return json.dumps(config, indent=2)
 
@@ -850,6 +891,15 @@ async def check_auth_config() -> str:
 #             "message": str(e),
 #             "error_type": type(e).__name__
 #         }, indent=2)
+
+# Conditionally register tools based on AUTH_METHOD
+if AUTH_METHOD == "DEVICE_CODE":
+    logger.info("Registering Device Code Flow tools: start_device_auth, complete_device_auth, device_auth_flow")
+    mcp.tool()(start_device_auth)
+    mcp.tool()(complete_device_auth)
+    mcp.tool()(device_auth_flow)
+else:
+    logger.info(f"Device Code Flow tools NOT registered (AUTH_METHOD={AUTH_METHOD})")
 
 if __name__ == "__main__":
     # Run the server
